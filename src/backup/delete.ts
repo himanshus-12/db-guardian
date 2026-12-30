@@ -1,27 +1,59 @@
-import fs from "fs";
-import { db } from "../registry/database.js";
+import fs from "node:fs";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
-export function deleteBackup(fileName: string) {
-    const backup = db.prepare(`
-        SELECT storage_path
-        FROM backups
-        WHERE file_name = ?
-    `).get(fileName) as { storage_path: string } | undefined;
+import {
+    db,
+    deleteBackupRecord,
+    getBackupByFileName,
+} from "../registry/database.js";
+import {
+    getBackupDirectory,
+    isPathInsideDirectory,
+    validateBackupFileName,
+} from "../utils/config.js";
+import { removeFromManifest } from "./manifest.js";
+
+export function deleteBackup(
+    fileName: string,
+    options: {
+        database?: DatabaseSync;
+        backupDirectory?: string;
+    } = {}
+): { fileName: string; fileDeleted: boolean; manifestUpdated: boolean } {
+    const database = options.database ?? db;
+    const backupDirectory = options.backupDirectory
+        ? path.resolve(options.backupDirectory)
+        : getBackupDirectory();
+
+    validateBackupFileName(fileName);
+
+    const backup = getBackupByFileName(fileName, database);
 
     if (!backup) {
-        console.log("Backup not found in registry!");
-        return;
+        throw new Error(`Backup not found in registry: ${fileName}`);
     }
 
-    if (fs.existsSync(backup.storage_path)) {
-        fs.unlinkSync(backup.storage_path);
+    const resolvedPath = path.resolve(backup.storage_path);
+    if (!isPathInsideDirectory(resolvedPath, backupDirectory)) {
+        throw new Error(
+            `Refusing to delete file outside the backup directory: ${backup.storage_path}`
+        );
     }
 
-    db.prepare(`
-        DELETE FROM backups
-        WHERE file_name = ?
-    `).run(fileName);
+    let fileDeleted = false;
+    if (fs.existsSync(resolvedPath)) {
+        fs.unlinkSync(resolvedPath);
+        fileDeleted = true;
+    } else {
+        console.log("Warning: Backup file was already missing on disk.");
+    }
 
-    console.log("Backup deleted successfully!");
-    console.log("Filename:", fileName);
+    deleteBackupRecord(fileName, database);
+    const manifestUpdated = removeFromManifest(fileName, backupDirectory);
+
+    console.log("Backup deleted successfully.");
+    console.log("File:", fileName);
+
+    return { fileName, fileDeleted, manifestUpdated };
 }

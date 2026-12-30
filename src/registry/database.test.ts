@@ -5,7 +5,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
-import { insertBackup, migrateManifest } from "./database.js";
+import {
+    deleteBackupRecord,
+    getAllBackups,
+    getBackupByFileName,
+    initializeDatabase,
+    insertBackup,
+    migrateManifest,
+} from "./database.js";
 
 describe("SQLite Registry", () => {
     let testDb: DatabaseSync;
@@ -20,17 +27,7 @@ describe("SQLite Registry", () => {
             path.join(testDirectory, "test.sqlite")
         );
 
-        testDb.exec(`
-            CREATE TABLE backups (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                file_name TEXT NOT NULL UNIQUE,
-                database_name TEXT NOT NULL,
-                created_at TEXT NOT NULL,
-                size INTEGER NOT NULL,
-                checksum TEXT NOT NULL,
-                storage_path TEXT NOT NULL
-            );
-        `);
+        initializeDatabase(testDb);
     });
 
     afterEach(() => {
@@ -110,5 +107,64 @@ describe("SQLite Registry", () => {
         expect(first.migrated).toBe(1);
         expect(second.migrated).toBe(0);
         expect(second.skipped).toBe(1);
+    });
+
+    it("should fetch, list in descending order, and delete backup records", () => {
+        insertBackup({
+            fileName: "older.dump",
+            databaseName: "test_db",
+            createdAt: "2026-12-25T10:00:00.000Z",
+            size: 100,
+            checksum: "aaa",
+            storagePath: "backups/older.dump"
+        }, testDb);
+
+        insertBackup({
+            fileName: "newer.dump",
+            databaseName: "test_db",
+            createdAt: "2026-12-27T10:00:00.000Z",
+            size: 200,
+            checksum: "bbb",
+            storagePath: "backups/newer.dump"
+        }, testDb);
+
+        const all = getAllBackups(testDb);
+        expect(all.map((b) => b.file_name)).toEqual(["newer.dump", "older.dump"]);
+        expect(getBackupByFileName("older.dump", testDb)?.size).toBe(100);
+        expect(deleteBackupRecord("older.dump", testDb)).toBe(1);
+        expect(getBackupByFileName("older.dump", testDb)).toBeUndefined();
+    });
+
+    it("should reject invalid manifest records and roll back atomically", () => {
+        expect(() =>
+            migrateManifest([
+                {
+                    fileName: "valid.dump",
+                    database: "test_db",
+                    createdAt: "2026-12-27T00:00:00.000Z",
+                    size: 512,
+                    checksum: "abc123"
+                },
+                {
+                    fileName: "../escape.dump",
+                    database: "test_db",
+                    createdAt: "2026-12-27T00:00:00.000Z",
+                    size: 512,
+                    checksum: "def456"
+                }
+            ], testDb, testDirectory)
+        ).toThrow("invalid backup record");
+
+        expect(getAllBackups(testDb)).toHaveLength(0);
+    });
+
+    it("should reject non-array manifest input", () => {
+        expect(() =>
+            migrateManifest(
+                { fileName: "bad.dump" } as unknown as [],
+                testDb,
+                testDirectory
+            )
+        ).toThrow("array");
     });
 });

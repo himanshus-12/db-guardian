@@ -1,158 +1,184 @@
-import "dotenv/config";
-import { spawn } from "child_process";
-import path from "path";
-import fs from "fs";
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import type { DatabaseSync } from "node:sqlite";
 
 import { generateChecksum } from "./checksum.js";
 import { saveManifest } from "./manifest.js";
-import { insertBackup } from "../registry/database.js";
+import { db, deleteBackupRecord, insertBackup } from "../registry/database.js";
+import {
+    getBackupDirectory,
+    getPgExecutablePath,
+    validateRequiredEnv,
+} from "../utils/config.js";
 
-export function createBackup(): Promise<void> {
+function removeFileIfExists(filePath: string): void {
+    try {
+        if (fs.existsSync(filePath)) {
+            fs.unlinkSync(filePath);
+        }
+    } catch {
+        // Ignore cleanup errors so the original backup error is preserved.
+    }
+}
+
+export function createBackup(
+    options: {
+        database?: DatabaseSync;
+        backupDirectory?: string;
+        env?: NodeJS.ProcessEnv;
+    } = {}
+): Promise<{
+    fileName: string;
+    storagePath: string;
+    size: number;
+    checksum: string;
+}> {
+    const database = options.database ?? db;
+    const env = options.env ?? process.env;
+
     return new Promise((resolve, reject) => {
-
-        // 1. Validate required environment variables
-        const requiredVariables = [
-            "PGHOST",
-            "PGPORT",
-            "PGUSER",
-            "PGDATABASE",
-            "PGPASSWORD",
-            "PG_BIN_DIR",
-        ];
-
-        for (const variable of requiredVariables) {
-            if (!process.env[variable]) {
-                return reject(
-                    new Error(`${variable} is not configured in .env`)
-                );
-            }
-        }
-
-        // 2. Configure PostgreSQL executable path
-        const pgDumpPath = path.join(
-            process.env.PG_BIN_DIR!,
-            "pg_dump.exe"
-        );
-
-        if (!fs.existsSync(pgDumpPath)) {
-            return reject(
-                new Error(`pg_dump.exe not found at: ${pgDumpPath}`)
-            );
-        }
-
-        // 3. Configure backup directory
-        const backupDirectory = path.resolve(
-            process.env.BACKUP_DIR || "backups"
-        );
+        let pgDumpPath: string;
+        let backupDirectory: string;
 
         try {
+            validateRequiredEnv(
+                [
+                    "PGHOST",
+                    "PGPORT",
+                    "PGUSER",
+                    "PGDATABASE",
+                    "PGPASSWORD",
+                    "PG_BIN_DIR",
+                ],
+                env
+            );
+
+            pgDumpPath = getPgExecutablePath("pg_dump", env);
+            backupDirectory = options.backupDirectory
+                ? path.resolve(options.backupDirectory)
+                : getBackupDirectory(env);
+
             fs.mkdirSync(backupDirectory, { recursive: true });
         } catch (error) {
             return reject(error);
         }
 
-        // 4. Generate unique backup filename
-        const timestamp = new Date()
-            .toISOString()
-            .replace(/[:.]/g, "-");
+        const createdAt = new Date().toISOString();
+        const timestamp = createdAt.replace(/[:.]/g, "-");
+        const fileName = `postgres-${timestamp}.dump`;
+        const backupFile = path.join(backupDirectory, fileName);
 
-        const backupFile = path.join(
-            backupDirectory,
-            `postgres-${timestamp}.dump`
-        );
+        let settled = false;
+        let errorOutput = "";
 
-        // 5. Execute PostgreSQL backup
+        const fail = (error: unknown) => {
+            if (settled) {
+                return;
+            }
+            settled = true;
+            removeFileIfExists(backupFile);
+            reject(error instanceof Error ? error : new Error(String(error)));
+        };
+
         const pgDump = spawn(
             pgDumpPath,
             [
-                "-h", process.env.PGHOST!,
-                "-p", process.env.PGPORT!,
-                "-U", process.env.PGUSER!,
-                "-d", process.env.PGDATABASE!,
+                "-h", env.PGHOST!,
+                "-p", env.PGPORT!,
+                "-U", env.PGUSER!,
+                "-d", env.PGDATABASE!,
                 "-F", "c",
-                "-f", backupFile
+                "-f", backupFile,
             ],
             {
                 env: {
-                    ...process.env,
-                    PGPASSWORD: process.env.PGPASSWORD
-                }
+                    ...env,
+                    PGPASSWORD: env.PGPASSWORD,
+                },
             }
         );
 
-        let errorOutput = "";
-
-        pgDump.stderr.on("data", (data) => {
+        pgDump.stderr?.on("data", (data) => {
             errorOutput += data.toString();
-            console.error(data.toString());
         });
 
-        // 6. Handle process errors
         pgDump.on("error", (error) => {
-            if (fs.existsSync(backupFile)) {
-                fs.unlinkSync(backupFile);
-            }
-            reject(error);
+            fail(new Error(`Failed to start pg_dump: ${error.message}`));
         });
 
-        // 7. Handle backup completion
         pgDump.on("close", (code) => {
+            if (settled) {
+                return;
+            }
 
             if (code !== 0) {
-                if (fs.existsSync(backupFile)) {
-                    fs.unlinkSync(backupFile);
-                }
-
-                return reject(
-                    new Error(
-                        `pg_dump exited with code ${code}. ${errorOutput}`
-                    )
-                );
+                const details = errorOutput.trim();
+                const message = details
+                    ? `pg_dump exited with code ${code}: ${details}`
+                    : `pg_dump exited with code ${code}.`;
+                return fail(new Error(message));
             }
 
+            let insertedInRegistry = false;
+
             try {
-                // 8. Validate generated backup
                 if (!fs.existsSync(backupFile)) {
-                    throw new Error("Backup file was not created!");
+                    throw new Error("Backup file was not created.");
                 }
 
                 const stats = fs.statSync(backupFile);
-
                 if (stats.size === 0) {
-                    fs.unlinkSync(backupFile);
-                    throw new Error("Backup file is empty!");
+                    throw new Error("Backup file is empty.");
                 }
 
-                // 9. Generate SHA-256 checksum
                 const checksum = generateChecksum(backupFile);
 
-                // 10. Store backup metadata in SQLite
-                insertBackup({
-                    fileName: path.basename(backupFile),
-                    databaseName: process.env.PGDATABASE!,
-                    createdAt: new Date().toISOString(),
-                    size: stats.size,
+                insertBackup(
+                    {
+                        fileName,
+                        databaseName: env.PGDATABASE!,
+                        createdAt,
+                        size: stats.size,
+                        checksum,
+                        storagePath: backupFile,
+                    },
+                    database
+                );
+                insertedInRegistry = true;
+
+                saveManifest(
+                    backupFile,
                     checksum,
-                    storagePath: backupFile,
-                });
+                    backupDirectory,
+                    env.PGDATABASE!,
+                    createdAt
+                );
 
-                // 11. Update JSON manifest
-                saveManifest(backupFile, checksum);
+                settled = true;
 
-                console.log("SQLite registry and JSON manifest updated!");
-                console.log("Backup created successfully!");
+                console.log("Backup created successfully.");
+                console.log("File:", fileName);
                 console.log("Location:", backupFile);
                 console.log("Size:", stats.size, "bytes");
                 console.log("SHA-256:", checksum);
 
-                resolve();
-
+                resolve({
+                    fileName,
+                    storagePath: backupFile,
+                    size: stats.size,
+                    checksum,
+                });
             } catch (error) {
-                if (fs.existsSync(backupFile)) {
-                    fs.unlinkSync(backupFile);
+                // Roll back the SQLite row if manifest update fails after insert.
+                if (insertedInRegistry) {
+                    try {
+                        deleteBackupRecord(fileName, database);
+                    } catch {
+                        // Preserve original error.
+                    }
                 }
-
-                reject(error);
+                fail(error);
             }
         });
     });

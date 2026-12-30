@@ -1,4 +1,3 @@
-
 import { Command } from "commander";
 import { testConnection } from "../../database/testConnection.js";
 

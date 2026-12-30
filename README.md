@@ -1,130 +1,152 @@
 # DB Guardian
 
-**A PostgreSQL Backup and Recovery CLI built with Node.js, TypeScript, and SQLite.**
+A local-first PostgreSQL backup and recovery CLI utility built with Node.js, TypeScript, `pg_dump`, `pg_restore`, SQLite (`node:sqlite`), and SHA-256 checksum verification.
 
-DB Guardian is a command-line utility designed to simplify PostgreSQL database backup management. It allows users to create backups, track backup metadata, verify file integrity, restore databases, and safely delete old backups.
+---
 
-It combines PostgreSQL's native backup utilities with a local SQLite registry, JSON manifest, and SHA-256 checksum verification.
+## 1. Project Overview
 
-## Features
+DB Guardian automates creating, tracking, verifying, restoring, and deleting local PostgreSQL backups from the command line. Every backup is stored in PostgreSQL's custom archive format (`.dump`), fingerprinted with a SHA-256 checksum, and tracked in both a local SQLite registry and a JSON manifest file.
 
-- **Database Connection Test:** Check connectivity to your PostgreSQL database.
-- **Create Backups:** Generate PostgreSQL backups using `pg_dump` in custom archive format.
-- **Backup Registry:** Store backup metadata in a local SQLite database.
-- **JSON Manifest:** Maintain a human-readable record of backup information.
-- **List Backups:** View all registered backups.
-- **Backup Information:** Inspect individual backup metadata.
-- **Checksum Verification:** Use SHA-256 to detect unexpected backup file modifications.
-- **Database Restore:** Restore verified backups using `pg_restore`.
-- **Safe Deletion:** Delete backup files and synchronize their registry records.
-- **Configuration Validation:** Validate required environment variables and paths.
+## 2. Problem Statement
 
-## Tech Stack
+Taking manual PostgreSQL backups makes it easy to lose track of dump files, accidentally restore corrupted or incomplete archives, or forget which database a backup belongs to. DB Guardian solves this by wrapping `pg_dump` and `pg_restore` with:
 
-| Technology   | Purpose                        |
-| ------------ | ------------------------------ |
-| Node.js      | Runtime environment            |
-| TypeScript   | Application development        |
-| PostgreSQL   | Database system                |
-| `pg`         | PostgreSQL connectivity        |
-| `pg_dump`    | Database backup                |
-| `pg_restore` | Database restoration           |
-| SQLite       | Local backup metadata registry |
-| Commander    | CLI command handling           |
-| dotenv       | Environment configuration      |
-| SHA-256      | Backup integrity verification  |
-| Vitest       | Automated testing              |
+- Consistent metadata tracking (filename, database, timestamp, size, checksum, path).
+- Automatic cleanup if a backup fails or produces an empty file.
+- Integrity verification before restoring.
+- Path-safety checks before deleting backup files.
+- Explicit confirmation before restoring into a target database.
 
-## Architecture
+## 3. Features
 
-DB Guardian follows a simple local-first architecture:
+- Test PostgreSQL database connectivity (`db test`).
+- Create custom-format PostgreSQL backups via `pg_dump`.
+- Generate SHA-256 checksums for every completed backup.
+- Automatically remove incomplete or 0-byte backup files on failure.
+- Store backup metadata in a local SQLite registry (`data/db-guardian.sqlite`).
+- Maintain a synchronized JSON manifest (`backups/manifest.json` or inside `BACKUP_DIR`).
+- Roll back SQLite metadata if the manifest update fails during backup.
+- List all backups sorted newest-first.
+- View detailed metadata for a single backup.
+- Verify backup integrity and detect missing or corrupted dump files.
+- Restore verified backups into `PGRESTORE_DATABASE` with explicit confirmation (`--yes` for non-interactive use).
+- Delete backups safely (checks that the path stays inside `BACKUP_DIR`, and updates both SQLite and `manifest.json`).
+- Migrate existing `manifest.json` records into SQLite atomically (`src/registry/migrate.ts`).
 
-1. The CLI receives commands from the user.
-2. PostgreSQL connectivity is handled through the `pg` package.
-3. `pg_dump` generates custom-format database archives.
-4. SHA-256 generates a checksum for each backup.
-5. Backup metadata is stored in SQLite and synchronized with a JSON manifest.
-6. Verification checks the backup against its recorded checksum.
-7. Restore verifies the archive before passing it to `pg_restore`.
+## 4. Technology Stack
 
-### Storage Structure
+- **Runtime:** Node.js (with built-in `node:sqlite`, `node:crypto`, `node:fs`, `node:child_process`, `node:readline/promises`)
+- **Language:** TypeScript (ES modules, `NodeNext`)
+- **Database Tools:** PostgreSQL, `pg_dump`, `pg_restore`, `pg`
+- **CLI Framework:** Commander
+- **Configuration:** `dotenv`
+- **Testing:** Vitest
+
+## 5. Architecture Overview
+
+DB Guardian follows a simple layered CLI design:
+
+```text
+User (CLI)
+   │
+   ▼
+src/index.ts (Commander CLI)
+   │
+   ├── src/cli/commands/db.ts ──► src/database/testConnection.ts ──► src/database/pool.ts (pg)
+   │
+   └── src/backup/
+          ├── backup.ts   ──► spawns pg_dump ──► checksum.ts ──► registry/database.ts (SQLite)
+          │                                                  └── manifest.ts (JSON)
+          ├── verify.ts   ──► registry/database.ts + checksum.ts
+          ├── restore.ts  ──► verify checksum + confirm ──► spawns pg_restore
+          ├── list.ts     ──► registry/database.ts
+          ├── info.ts     ──► registry/database.ts
+          └── delete.ts   ──► path check ──► fs.unlink ──► registry/database.ts + manifest.ts
+```
+
+Shared environment validation, executable lookup, filename validation, and directory-containment helpers live in `src/utils/config.ts`.
+
+## 6. Project Folder Structure
 
 ```text
 db-guardian/
-├── backups/
-│   ├── postgres-timestamp.dump
-│   └── manifest.json
-│
-├── data/
-│   └── db-guardian.sqlite
-│
-└── src/
-    ├── backup/
-    ├── cli/
-    ├── database/
-    ├── registry/
-    ├── utils/
-    └── index.ts
+├── backups/                  # Local .dump files and manifest.json (gitignored)
+├── data/                     # Local SQLite database db-guardian.sqlite (gitignored)
+├── dist/                     # Compiled JavaScript output (gitignored)
+├── src/
+│   ├── backup/
+│   │   ├── backup.ts         # Create backup via pg_dump with cleanup & rollback
+│   │   ├── backup.test.ts
+│   │   ├── checksum.ts       # SHA-256 checksum calculation
+│   │   ├── checksum.test.ts
+│   │   ├── delete.ts         # Safe delete across disk, SQLite, and manifest
+│   │   ├── delete.test.ts
+│   │   ├── info.ts           # Display metadata for one backup
+│   │   ├── list.ts           # List all registered backups
+│   │   ├── manifest.ts       # Read, append, and remove entries in manifest.json
+│   │   ├── manifest.test.ts
+│   │   ├── restore.ts        # Integrity-checked restore via pg_restore
+│   │   ├── restore.test.ts
+│   │   ├── verify.ts         # Verify backup file exists and matches SHA-256
+│   │   └── verify.test.ts
+│   ├── cli/
+│   │   ├── commands/
+│   │   │   └── db.ts         # `db test` subcommand
+│   │   └── cli.test.ts
+│   ├── database/
+│   │   ├── pool.ts           # PostgreSQL Pool factory using env variables
+│   │   └── testConnection.ts # Connectivity check
+│   ├── registry/
+│   │   ├── check.ts          # Quick script to print registry rows
+│   │   ├── database.ts       # SQLite schema initialization and CRUD helpers
+│   │   ├── database.test.ts
+│   │   └── migrate.ts        # One-time migration script from manifest.json
+│   ├── utils/
+│   │   ├── config.ts         # Env, executable, filename, and path helpers
+│   │   └── config.test.ts
+│   └── index.ts              # CLI entry point
+├── .env.example              # Placeholder environment configuration
+├── .gitignore
+├── package.json
+├── package-lock.json
+├── tsconfig.json
+└── README.md
 ```
 
-## Prerequisites
+## 7. Installation Instructions
 
-Before installing, make sure you have:
+1. Clone or open the project folder:
+   ```bash
+   cd db-guardian
+   ```
+2. Install dependencies:
+   ```bash
+   npm install
+   ```
+3. Build TypeScript output:
+   ```bash
+   npm run build
+   ```
 
-- Node.js 22.5 or later.
-- npm.
-- PostgreSQL installed and running.
-- PostgreSQL command-line utilities (`pg_dump` and `pg_restore`).
-- A PostgreSQL user with the required database permissions.
+## 8. PostgreSQL Prerequisites
 
-Check your installations:
+- A running PostgreSQL server.
+- PostgreSQL client utilities (`pg_dump` and `pg_restore`) installed locally.
+  - On Windows, these are typically inside `C:\Program Files\PostgreSQL\<version>\bin`.
+  - On macOS/Linux, they are typically inside `/usr/bin` or your PostgreSQL installation's `bin` directory.
+- A target database created in advance before running `restore`.
 
-```bash
-node --version
-npm --version
-```
+## 9. Environment Configuration
 
-## Installation
-
-### 1. Clone the repository
-
-```bash
-git clone https://github.com/himanshus-12/db-guardian.git
-cd db-guardian
-```
-
-### 2. Install dependencies
-
-```bash
-npm install
-```
-
-### 3. Configure environment variables
-
-Create your local environment file.
-
-**Windows CMD:**
-
-```cmd
-copy .env.example .env
-```
-
-**Linux/macOS:**
-
-```bash
-cp .env.example .env
-```
-
-### 4. Configure PostgreSQL
-
-Open `.env` and provide your database configuration:
+Copy `.env.example` to `.env` and fill in your local values (never commit `.env`):
 
 ```env
 PGHOST=localhost
 PGPORT=5432
-PGDATABASE=your_source_database
-PGUSER=your_postgres_username
-PGPASSWORD=your_postgres_password
+PGDATABASE=your_database
+PGUSER=your_username
+PGPASSWORD=your_password
 
 PGRESTORE_DATABASE=your_restore_database
 
@@ -132,124 +154,128 @@ PG_BIN_DIR=C:\Program Files\PostgreSQL\19\bin
 BACKUP_DIR=backups
 ```
 
-Replace the example values with your actual configuration.
+| Variable | Required For | Description |
+| --- | --- | --- |
+| `PGHOST` | `db test`, `backup`, `restore` | PostgreSQL server host |
+| `PGPORT` | `db test`, `backup`, `restore` | PostgreSQL server port (`1`–`65535`) |
+| `PGDATABASE` | `db test`, `backup` | Source database to back up |
+| `PGUSER` | `db test`, `backup`, `restore` | PostgreSQL username |
+| `PGPASSWORD` | `db test`, `backup`, `restore` | PostgreSQL password (passed via env, never printed) |
+| `PGRESTORE_DATABASE` | `restore` | Target database for restores |
+| `PG_BIN_DIR` | `backup`, `restore` | Directory containing `pg_dump` and `pg_restore` |
+| `BACKUP_DIR` | Optional (default: `backups`) | Local folder for `.dump` files and `manifest.json` |
 
-**Important:**
+## 10. How to Run the Project
 
-- `PGDATABASE` specifies the source database used for backups.
-- `PGRESTORE_DATABASE` specifies the destination database used during restoration.
-- The destination database must already exist.
-- `PG_BIN_DIR` must point to the PostgreSQL `bin` directory containing `pg_dump` and `pg_restore`.
-
-### 5. Build the project
+Run the compiled CLI:
 
 ```bash
-npm run build
+node dist/index.js --help
 ```
 
-### 6. Check the CLI
+Or via npm:
 
 ```bash
 npm start -- --help
 ```
 
-## CLI Commands
-
-DB Guardian provides the following commands.
-
-| Command              | Description                  |
-| -------------------- | ---------------------------- |
-| `db test`            | Test PostgreSQL connectivity |
-| `backup`             | Create a new database backup |
-| `list`               | List registered backups      |
-| `info <fileName>`    | Display backup information   |
-| `verify <fileName>`  | Verify backup integrity      |
-| `restore <fileName>` | Restore a backup             |
-| `delete <fileName>`  | Delete a backup              |
-
-### 1. Test database connection
+During development with TypeScript directly:
 
 ```bash
-npm start -- db test
+npm run dev
 ```
 
-Checks the PostgreSQL connection using the configured environment variables.
+Note: On Windows PowerShell, if `npm.ps1` is blocked by execution policy, use `npm.cmd` and `npx.cmd`.
 
-### 2. Create a backup
+## 11. CLI Commands and Examples
+
+Show help:
 
 ```bash
-npm start -- backup
+node dist/index.js --help
 ```
 
-Creates a timestamped `.dump` file in the configured backup directory and registers its metadata.
-
-### 3. List backups
+Test PostgreSQL connection:
 
 ```bash
-npm start -- list
+node dist/index.js db test
 ```
 
-Displays all registered backups.
-
-### 4. View backup information
+Create a backup:
 
 ```bash
-npm start -- info postgres-timestamp.dump
+node dist/index.js backup
 ```
 
-Displays the metadata associated with a specific backup.
-
-### 5. Verify backup integrity
+List all backups:
 
 ```bash
-npm start -- verify postgres-timestamp.dump
+node dist/index.js list
 ```
 
-Calculates the current SHA-256 checksum and compares it with the stored checksum.
-
-If the values do not match, verification fails.
-
-### 6. Restore a database
+Show metadata for one backup:
 
 ```bash
-npm start -- restore postgres-timestamp.dump
+node dist/index.js info postgres-2026-12-27T09-24-23-921Z.dump
 ```
 
-Verifies the backup before restoration and asks for confirmation.
-
-For an explicitly approved non-interactive restore:
+Verify backup integrity:
 
 ```bash
-npm start -- restore postgres-timestamp.dump --yes
+node dist/index.js verify postgres-2026-12-27T09-24-23-921Z.dump
 ```
 
-The destination database must already exist. Review the destination carefully before confirming.
-
-### 7. Delete a backup
+Restore a backup (interactive confirmation prompt):
 
 ```bash
-npm start -- delete postgres-timestamp.dump
+node dist/index.js restore postgres-2026-12-27T09-24-23-921Z.dump
 ```
 
-Deletes the selected backup and removes its associated metadata from SQLite and the JSON manifest.
+Restore a backup non-interactively (explicit confirmation flag):
 
-## Backup Integrity
+```bash
+node dist/index.js restore postgres-2026-12-27T09-24-23-921Z.dump --yes
+```
 
-DB Guardian uses SHA-256 hashing to detect unexpected modifications to backup files.
+Delete a backup (removes `.dump` file, SQLite entry, and `manifest.json` entry):
 
-The verification process:
+```bash
+node dist/index.js delete postgres-2026-12-27T09-24-23-921Z.dump
+```
 
-1. Retrieves the backup metadata from SQLite.
-2. Checks whether the backup file exists and is non-empty.
-3. Calculates a new SHA-256 checksum.
-4. Compares it with the checksum stored during backup creation.
-5. Reports whether verification succeeds or fails.
+All commands exit with a non-zero exit code (`1`) when validation or execution fails.
 
-This helps detect accidental corruption or unexpected file modifications before restoration.
+## 12. Backup Workflow
 
-**Note:** A checksum is an integrity check, not encryption. It does not independently guarantee that a backup can be restored successfully.
+1. Validate required environment variables (`PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE`, `PGPASSWORD`, `PG_BIN_DIR`) and confirm `PGPORT` is a valid port number.
+2. Confirm `pg_dump` (`pg_dump.exe` on Windows) exists inside `PG_BIN_DIR`.
+3. Create `BACKUP_DIR` if it does not exist.
+4. Generate a timestamped filename (`postgres-<ISO-timestamp>.dump`).
+5. Spawn `pg_dump -F c -f <file>` with `PGPASSWORD` passed through the child process environment (never as a CLI argument).
+6. If `pg_dump` fails to start, exits non-zero, fails to create the file, or creates a 0-byte file, delete the incomplete file and fail.
+7. Calculate the SHA-256 checksum of the completed `.dump` file.
+8. Insert backup metadata into SQLite (`data/db-guardian.sqlite`).
+9. Append matching metadata to `<BACKUP_DIR>/manifest.json`. If the manifest write fails, roll back the SQLite entry and delete the backup file so no misleading metadata remains.
 
-## Testing
+## 13. Verification Workflow
+
+1. Reject invalid or path-traversal filenames.
+2. Look up the backup record in SQLite.
+3. Confirm the file exists on disk, is a regular file, and is non-empty.
+4. Recompute its SHA-256 checksum.
+5. Compare the current checksum against the stored checksum.
+6. Exit `0` on match, or exit `1` with a clear error message if missing, empty, or corrupted.
+
+## 14. Restore Workflow
+
+1. Reject invalid or path-traversal filenames.
+2. Validate required environment variables (including `PGRESTORE_DATABASE`) and confirm `pg_restore` exists inside `PG_BIN_DIR`.
+3. Look up the backup in SQLite, verify the file exists and is non-empty, and verify its SHA-256 checksum matches the stored checksum.
+4. Require explicit confirmation before running `pg_restore` (interactive prompt on TTY, or `--yes` flag for non-interactive usage). Displays a warning if `PGRESTORE_DATABASE` matches `PGDATABASE`.
+5. Spawn `pg_restore --no-owner -d <PGRESTORE_DATABASE> <file>` with `PGPASSWORD` passed via environment.
+6. Report success only when `pg_restore` exits with code `0`; otherwise reject with a clear error message.
+
+## 15. Testing Instructions
 
 Run the automated test suite:
 
@@ -263,39 +289,20 @@ Run TypeScript type checking:
 npx tsc --noEmit
 ```
 
-Build the application:
+Build the compiled output:
 
 ```bash
 npm run build
 ```
 
-The project uses Vitest for automated testing.
+All automated tests use temporary directories, temporary SQLite databases, placeholder credentials, and mocked child processes. They never touch real backup files, real SQLite data, or live PostgreSQL databases.
 
-## Current Limitations
+## 16. Limitations and Future Improvements
 
-DB Guardian currently focuses on local PostgreSQL backup management.
-
-- Backups are stored locally.
-- There is no automated backup scheduler.
-- There is no automatic backup retention policy.
-- Restore requires an existing destination database.
-- There is no cloud storage or remote replication.
-- Automated tests do not replace testing restoration against a real PostgreSQL server.
-
-## Security Considerations
-
-- Never commit your `.env` file.
-- Never expose database credentials in source code.
-- Keep database backup files private because they may contain sensitive information.
-- Carefully verify the destination before restoring.
-- Do not restore an archive that fails checksum verification.
-
-## Future Improvements
-
-Potential future enhancements include:
-
-- Automated backup scheduling.
-- Configurable backup retention policies.
-- Streaming checksum calculation for large archives.
-- More comprehensive end-to-end recovery testing.
-- Improved backup reporting and operational logging.
+- **Local-only storage:** Backups are stored only on the local filesystem. Offsite replication is intentionally out of scope for this version.
+- **In-memory checksum calculation:** `generateChecksum` uses `fs.readFileSync`, which is simple and fast for small/medium databases, but streaming with `fs.createReadStream` would handle multi-gigabyte dumps with lower memory usage.
+- **Manual scheduling:** Backups are run on demand via the CLI rather than on an automated cron/scheduler.
+- **No retention policy:** Old backups must currently be deleted manually with `delete`.
+- **Single-file manifest:** `manifest.json` is kept alongside SQLite for readability and migration, so large backup histories would benefit from relying solely on SQLite or using atomic temp-file writes for `manifest.json`.
+- **Restore flags:** `pg_restore` runs without `--clean` or `--create` to avoid unexpected destructive drops; restoring over an already populated schema may report existing-object errors from PostgreSQL.
+- **Database integration tests:** Automated tests mock `pg_dump` and `pg_restore` so no live PostgreSQL instance is required in CI or local unit testing.

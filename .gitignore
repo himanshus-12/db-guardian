@@ -1,4 +1,3 @@
-
 # Environment variables and secrets
 .env
 .env.*
@@ -18,8 +17,11 @@ backups/
 data/
 *.sqlite
 *.sqlite3
+*.sqlite-wal
+*.sqlite-shm
 
 # Logs
+logs/
 *.log
 
 # Operating system files

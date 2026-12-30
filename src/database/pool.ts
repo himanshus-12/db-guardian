@@ -1,13 +1,19 @@
-
 import "dotenv/config";
 import { Pool } from "pg";
+import { validateRequiredEnv } from "../utils/config.js";
 
-export const pool = new Pool({
-    host: process.env.PGHOST,
-    port: Number(process.env.PGPORT),
-    database: process.env.PGDATABASE,
-    user: process.env.PGUSER,
-    password: process.env.PGPASSWORD,
-    max: 10,
-});
+export function createPool(env: NodeJS.ProcessEnv = process.env): Pool {
+    validateRequiredEnv(
+        ["PGHOST", "PGPORT", "PGDATABASE", "PGUSER", "PGPASSWORD"],
+        env
+    );
 
+    return new Pool({
+        host: env.PGHOST!,
+        port: Number(env.PGPORT),
+        database: env.PGDATABASE!,
+        user: env.PGUSER!,
+        password: env.PGPASSWORD!,
+        max: 10,
+    });
+}

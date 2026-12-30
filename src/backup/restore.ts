@@ -1,118 +1,147 @@
+import { spawn } from "node:child_process";
+import fs from "node:fs";
+import type { DatabaseSync } from "node:sqlite";
 
-import "dotenv/config";
-import { spawn } from "child_process";
-import path from "path";
-import { db } from "../registry/database.js";
+import { db, getBackupByFileName } from "../registry/database.js";
+import {
+    getPgExecutablePath,
+    validateBackupFileName,
+    validateRequiredEnv,
+} from "../utils/config.js";
 import { generateChecksum } from "./checksum.js";
-import fs from "fs";
 
-export function restoreBackup(fileName: string): Promise<void> {
-    return new Promise((resolve, reject) => {
+export interface RestoreOptions {
+    database?: DatabaseSync;
+    env?: NodeJS.ProcessEnv;
+    confirm?: (details: {
+        fileName: string;
+        targetDatabase: string;
+        host: string;
+        port: string;
+        isSameAsSource: boolean;
+    }) => Promise<boolean>;
+}
 
-        // 1. Validate configuration
-        const requiredVariables = [
+export async function restoreBackup(
+    fileName: string,
+    options: RestoreOptions = {}
+): Promise<{ fileName: string; targetDatabase: string }> {
+    const database = options.database ?? db;
+    const env = options.env ?? process.env;
+
+    validateBackupFileName(fileName);
+
+    validateRequiredEnv(
+        [
             "PGHOST",
             "PGPORT",
             "PGUSER",
             "PGPASSWORD",
             "PG_BIN_DIR",
             "PGRESTORE_DATABASE",
-        ];
+        ],
+        env
+    );
 
-        for (const variable of requiredVariables) {
-            if (!process.env[variable]) {
-                return reject(
-                    new Error(`${variable} is not configured in .env`)
-                );
+    const pgRestorePath = getPgExecutablePath("pg_restore", env);
+    const backup = getBackupByFileName(fileName, database);
+
+    if (!backup) {
+        throw new Error(`Backup not found in registry: ${fileName}`);
+    }
+
+    if (!fs.existsSync(backup.storage_path)) {
+        throw new Error(`Backup file not found: ${backup.storage_path}`);
+    }
+
+    const stats = fs.statSync(backup.storage_path);
+    if (!stats.isFile() || stats.size === 0) {
+        throw new Error(`Backup file is invalid or empty: ${backup.storage_path}`);
+    }
+
+    const currentChecksum = generateChecksum(backup.storage_path);
+    if (currentChecksum !== backup.checksum) {
+        throw new Error("Backup integrity check failed! Restore aborted.");
+    }
+
+    const targetDatabase = env.PGRESTORE_DATABASE!;
+    const isSameAsSource = Boolean(
+        env.PGDATABASE && targetDatabase === env.PGDATABASE
+    );
+
+    if (options.confirm) {
+        const approved = await options.confirm({
+            fileName,
+            targetDatabase,
+            host: env.PGHOST!,
+            port: env.PGPORT!,
+            isSameAsSource,
+        });
+
+        if (!approved) {
+            throw new Error("Restore cancelled by user.");
+        }
+    }
+
+    console.log("Backup integrity verified. Starting restore...");
+
+    return new Promise((resolve, reject) => {
+        let settled = false;
+        let errorOutput = "";
+
+        const fail = (error: unknown) => {
+            if (settled) {
+                return;
             }
-        }
+            settled = true;
+            reject(error instanceof Error ? error : new Error(String(error)));
+        };
 
-        // 2. Locate pg_restore executable
-        const pgRestorePath = path.join(
-            process.env.PG_BIN_DIR!,
-            "pg_restore.exe"
-        );
-
-        if (!fs.existsSync(pgRestorePath)) {
-            return reject(
-                new Error(`pg_restore.exe not found at: ${pgRestorePath}`)
-            );
-        }
-
-        // 3. Find backup in SQLite registry
-        const backup = db.prepare(`
-            SELECT checksum, storage_path
-            FROM backups
-            WHERE file_name = ?
-        `).get(fileName) as
-            | { checksum: string; storage_path: string }
-            | undefined;
-
-        if (!backup) {
-            return reject(
-                new Error("Backup not found in SQLite registry!")
-            );
-        }
-
-        // 4. Check whether backup file exists
-        if (!fs.existsSync(backup.storage_path)) {
-            return reject(new Error("Backup file not found!"));
-        }
-
-        // 5. Verify backup integrity
-        const currentChecksum = generateChecksum(backup.storage_path);
-
-        if (currentChecksum !== backup.checksum) {
-            return reject(
-                new Error("Backup integrity check failed! Restore aborted.")
-            );
-        }
-
-        console.log("Backup integrity verified. Starting restore...");
-
-        // 6. Restore into configured target database
         const pgRestore = spawn(
             pgRestorePath,
             [
-                "-h", process.env.PGHOST!,
-                "-p", process.env.PGPORT!,
-                "-U", process.env.PGUSER!,
-                "-d", process.env.PGRESTORE_DATABASE!,
+                "-h", env.PGHOST!,
+                "-p", env.PGPORT!,
+                "-U", env.PGUSER!,
+                "-d", targetDatabase,
                 "--no-owner",
-                backup.storage_path
+                backup.storage_path,
             ],
             {
                 env: {
-                    ...process.env,
-                    PGPASSWORD: process.env.PGPASSWORD
-                }
+                    ...env,
+                    PGPASSWORD: env.PGPASSWORD,
+                },
             }
         );
 
-        let errorOutput = "";
-
-        pgRestore.stderr.on("data", (data) => {
+        pgRestore.stderr?.on("data", (data) => {
             errorOutput += data.toString();
-            console.error(data.toString());
         });
 
-        pgRestore.on("error", reject);
+        pgRestore.on("error", (error) => {
+            fail(new Error(`Failed to start pg_restore: ${error.message}`));
+        });
 
         pgRestore.on("close", (code) => {
-            if (code === 0) {
-                console.log("Database restored successfully!");
-                console.log(
-                    "Target database:",
-                    process.env.PGRESTORE_DATABASE
-                );
-                resolve();
-            } else {
-                reject(
-                    new Error(
-                        `pg_restore exited with code ${code}. ${errorOutput}`
-                    )
-                );
+            if (settled) {
+                return;
             }
+
+            if (code !== 0) {
+                const details = errorOutput.trim();
+                const message = details
+                    ? `pg_restore exited with code ${code}: ${details}`
+                    : `pg_restore exited with code ${code}.`;
+                return fail(new Error(message));
+            }
+
+            settled = true;
+            console.log("Database restored successfully.");
+            console.log("File:", fileName);
+            console.log("Target database:", targetDatabase);
+
+            resolve({ fileName, targetDatabase });
         });
     });
 }

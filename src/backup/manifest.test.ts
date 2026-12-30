@@ -3,7 +3,7 @@ import { describe, it, expect, beforeEach, afterEach } from "vitest";
 import fs from "fs";
 import path from "path";
 import os from "os";
-import { saveManifest } from "./manifest.js";
+import { readManifest, removeFromManifest, saveManifest } from "./manifest.js";
 
 describe("saveManifest", () => {
     let testDirectory: string;
@@ -83,5 +83,53 @@ describe("saveManifest", () => {
                 path.join(testDirectory, "manifest")
             )
         ).toThrow();
+    });
+
+    it("should return an empty array when manifest.json does not exist", () => {
+        const missingDir = path.join(testDirectory, "no-manifest");
+        expect(readManifest(missingDir)).toEqual([]);
+    });
+
+    it("should throw a clear error when manifest.json contains malformed JSON", () => {
+        const manifestDirectory = path.join(testDirectory, "bad-json");
+        fs.mkdirSync(manifestDirectory, { recursive: true });
+        fs.writeFileSync(path.join(manifestDirectory, "manifest.json"), "{ invalid json");
+
+        expect(() => readManifest(manifestDirectory)).toThrow("not valid JSON");
+        expect(() => saveManifest(backupFile, "abc123", manifestDirectory)).toThrow("not valid JSON");
+    });
+
+    it("should throw a clear error when manifest.json is not an array", () => {
+        const manifestDirectory = path.join(testDirectory, "not-array");
+        fs.mkdirSync(manifestDirectory, { recursive: true });
+        fs.writeFileSync(
+            path.join(manifestDirectory, "manifest.json"),
+            JSON.stringify({ fileName: "backup.dump" })
+        );
+
+        expect(() => readManifest(manifestDirectory)).toThrow("JSON array");
+        expect(() => saveManifest(backupFile, "abc123", manifestDirectory)).toThrow("JSON array");
+    });
+
+    it("should remove an entry from manifest.json", () => {
+        const manifestDirectory = path.join(testDirectory, "remove");
+        const secondFile = path.join(testDirectory, "second.dump");
+        fs.writeFileSync(secondFile, "second backup");
+
+        saveManifest(backupFile, "abc123", manifestDirectory, "db1", "2026-12-27T00:00:00.000Z");
+        saveManifest(secondFile, "def456", manifestDirectory, "db1", "2026-12-27T01:00:00.000Z");
+
+        const removed = removeFromManifest("backup.dump", manifestDirectory);
+        const manifest = readManifest(manifestDirectory);
+
+        expect(removed).toBe(true);
+        expect(manifest).toHaveLength(1);
+        expect(manifest[0].fileName).toBe("second.dump");
+        expect(removeFromManifest("backup.dump", manifestDirectory)).toBe(false);
+    });
+
+    it("should return false when removing from a missing manifest file", () => {
+        const missingDir = path.join(testDirectory, "missing-manifest");
+        expect(removeFromManifest("backup.dump", missingDir)).toBe(false);
     });
 });

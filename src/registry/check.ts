@@ -1,9 +1,8 @@
-import { db } from "./database.js";
+import { db, getAllBackups } from "./database.js";
 
-const backups = db.prepare(
-    "SELECT * FROM backups"
-).all();
-
-console.log(backups);
-
-db.close();
+try {
+    const backups = getAllBackups(db);
+    console.log(backups);
+} finally {
+    db.close();
+}
